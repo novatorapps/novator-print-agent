@@ -1,0 +1,14 @@
+# systemd unit: copy to /etc/systemd/system/, run `python3 novator_print_agent.py setup` as root first
+# (writes /etc/novator_print_agent.ini), then: systemctl enable --now novator-print-agent
+[Unit]
+Description=Novator Print Agent (Odoo Direct Print)
+After=network-online.target cups.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/novator-print-agent/novator_print_agent.py run --config /etc/novator_print_agent.ini
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

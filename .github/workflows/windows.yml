@@ -1,0 +1,99 @@
+name: Windows agent
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip pyinstaller pywin32 pypdfium2 pillow
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path novator_print_agent.py -Pattern "^VERSION = '(.+)'").Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Build exe
+        run: pyinstaller --onefile --noconsole --name NovatorPrintAgent --hidden-import win32timezone novator_print_agent.py
+      - name: Test printers (file ports)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force C:\nvp | Out-Null
+          Start-Service Spooler
+          Get-PrinterDriver | Select-Object -ExpandProperty Name
+          Add-PrinterDriver -Name "Generic / Text Only" -ErrorAction SilentlyContinue
+          Add-PrinterPort -Name "C:\nvp\laser.pdf"
+          Add-PrinterPort -Name "C:\nvp\zebra.prn"
+          Add-Printer -Name "Test Laser" -DriverName "Microsoft Print To PDF" -PortName "C:\nvp\laser.pdf"
+          Add-Printer -Name "Test Zebra" -DriverName "Generic / Text Only" -PortName "C:\nvp\zebra.prn"
+          Get-Printer | Format-Table Name, DriverName, PortName
+      - name: Test document
+        run: python tests\make_pdf.py C:\nvp\test.pdf
+      - name: Test with the Python source
+        shell: pwsh
+        run: |
+          $srv = Start-Process python -ArgumentList "tests\fake_odoo.py","8099","nvp_citoken_0123456789abcdef","C:\nvp\test.pdf","C:\nvp\out1" -PassThru
+          Start-Sleep 2
+          "[odoo]`nurl = http://127.0.0.1:8099`ntoken = nvp_citoken_0123456789abcdef`ndatabase = ci`n" | Set-Content C:\nvp\agent.ini
+          python novator_print_agent.py printers --config C:\nvp\agent.ini
+          python novator_print_agent.py once --config C:\nvp\agent.ini
+          python tests\check.py C:\nvp\out1 C:\nvp\laser.pdf C:\nvp\zebra.prn
+          $code = $LASTEXITCODE
+          Stop-Process -Id $srv.Id
+          exit $code
+      - name: Test with the built exe
+        shell: pwsh
+        run: |
+          Remove-Item C:\nvp\laser.pdf, C:\nvp\zebra.prn -ErrorAction SilentlyContinue
+          $srv = Start-Process python -ArgumentList "tests\fake_odoo.py","8099","nvp_citoken_0123456789abcdef","C:\nvp\test.pdf","C:\nvp\out2" -PassThru
+          Start-Sleep 2
+          Start-Process dist\NovatorPrintAgent.exe -ArgumentList "once","--config","C:\nvp\agent.ini" -Wait
+          Get-Content C:\nvp\novator_print_agent.log -ErrorAction SilentlyContinue
+          python tests\check.py C:\nvp\out2 C:\nvp\laser.pdf C:\nvp\zebra.prn
+          $code = $LASTEXITCODE
+          Stop-Process -Id $srv.Id
+          exit $code
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=${{ steps.ver.outputs.version }} windows\installer.iss
+      - name: Test silent install
+        shell: pwsh
+        run: |
+          Start-Process dist\NovatorPrintAgentSetup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/URL=http://127.0.0.1:8099","/TOKEN=nvp_citoken_0123456789abcdef" -Wait
+          Get-Content "C:\ProgramData\Novator Print Agent\novator_print_agent.ini"
+          if (-not (Test-Path "C:\Program Files\Novator Print Agent\NovatorPrintAgent.exe")) { throw "exe not installed" }
+          schtasks /Query /TN "Novator Print Agent"
+          if ($LASTEXITCODE -ne 0) { throw "logon task missing" }
+          $ini = Get-Content "C:\ProgramData\Novator Print Agent\novator_print_agent.ini" -Raw
+          if ($ini -notmatch "nvp_citoken_0123456789abcdef") { throw "token not written" }
+          Start-Process "C:\Program Files\Novator Print Agent\unins000.exe" -ArgumentList "/VERYSILENT" -Wait
+          schtasks /Query /TN "Novator Print Agent" 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "task left after uninstall" }
+          "install / uninstall OK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NovatorPrintAgent-${{ steps.ver.outputs.version }}
+          path: |
+            dist/NovatorPrintAgentSetup.exe
+            dist/NovatorPrintAgent.exe
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/NovatorPrintAgentSetup.exe
+            novator_print_agent.py
