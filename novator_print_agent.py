@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
-"""Novator Print Agent: prints jobs from Odoo Direct Print on local printers, and (since 1.1.0)
-reads ZKTeco biometric devices for Biometric Attendance Pro (see nv_biometric.py, [biometric] section).
+"""Novator Print Agent: prints jobs from Odoo Direct Print on local printers, is the
+secure backup of the Odoo Pakistan Tax apps (FBR, PRA, SRB, KPRA, FBR Digital Invoicing), and
+reads ZKTeco biometric devices for Biometric Attendance Pro (nv_biometric.py, [biometric] section).
 
-Copyright Novator Technologies. Licensed to buyers of the Odoo app "Direct Print"
-(novator_direct_print) under the Odoo Proprietary License v1.0.
+Copyright Novator Technologies. Licensed to buyers of the Odoo apps "Direct Print"
+(novator_direct_print), "Pakistan Tax Secure Backup" (novator_pk_tax_relay) and "Biometric
+Attendance Pro" (novator_biometric_attendance_pro) under the Odoo Proprietary License v1.0.
 
-The agent only makes outgoing HTTPS requests to your Odoo. Nothing is sent anywhere else.
+Printing: the agent only makes outgoing HTTPS requests to your Odoo.
+Secure backup: when your Odoo server cannot reach the tax authority, Odoo hands the sale to
+the agent, which posts it to the authority from the shop's internet connection and reports
+the answer to Odoo. The authority's token comes from Odoo with each job and stays in memory
+for that one request: it is never written to disk or to the log. A local journal (no
+credentials) makes sure a sale is never posted twice.
 
 Usage:
-    python3 novator_print_agent.py setup      # enter Odoo URL and token
-    python3 novator_print_agent.py            # run (same as "run")
-    python3 novator_print_agent.py printers   # list the printers the agent can see
-    python3 novator_print_agent.py once       # one poll, then exit (for checks)
-    python3 novator_print_agent.py biometric-test   # connect to the biometric devices Odoo lists
+    python3 novator_print_agent.py setup        # Direct Print: enter Odoo URL and token
+    python3 novator_print_agent.py relay-setup  # Secure backup: enter Odoo URL and token
+    python3 novator_print_agent.py              # run (same as "run")
+    python3 novator_print_agent.py printers     # list the printers the agent can see
+    python3 novator_print_agent.py once         # one print poll, then exit (for checks)
+    python3 novator_print_agent.py relay-once   # one secure backup round, then exit
+    python3 novator_print_agent.py biometric-test # connect to the biometric devices Odoo lists
 
 Linux / macOS print through CUPS (lp). Windows prints through the Windows spooler
 (needs: pip install pywin32 pypdfium2). Network label printers (ZPL over port 9100)
 can be added in the [network_printers] section of the configuration file.
 """
 import configparser
+import http.client
+import http.server
 import http.cookiejar
 import json
 import logging
@@ -27,22 +38,25 @@ import os
 import platform
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
-import threading
 import urllib.request
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 IS_WINDOWS = sys.platform.startswith('win')
 DEFAULT_POLL = 3
 HELLO_EVERY = 300
 MAX_BACKOFF = 60
 NETWORK_PREFIX = 'net:'
+RELAY_POLL = 20
+RELAY_PORT = 8737
 
 _logger = logging.getLogger('novator_print_agent')
 
@@ -127,6 +141,68 @@ class Config:
             self.parser.write(f)
         if not IS_WINDOWS:
             os.chmod(self.path, 0o600)
+
+    # Secure backup (Pakistan Tax) ------------------------------------------
+    def relay(self):
+        return RelaySettings(self)
+
+    def save_relay(self, url, token, database='', port=RELAY_PORT):
+        if not self.parser.has_section('relay'):
+            self.parser.add_section('relay')
+        self.parser.set('relay', 'url', url.rstrip('/'))
+        self.parser.set('relay', 'token', token)
+        self.parser.set('relay', 'database', database)
+        self.parser.set('relay', 'port', str(port or RELAY_PORT))
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write('# Novator Print Agent configuration\n')
+            self.parser.write(f)
+        if not IS_WINDOWS:
+            os.chmod(self.path, 0o600)
+
+
+class RelaySettings:
+    """The [relay] section, shaped like the [odoo] one so OdooClient can use it."""
+
+    def __init__(self, config):
+        self.config = config
+        self.path = config.path
+
+    def get(self, key, default=''):
+        return self.config.parser.get('relay', key, fallback=default).strip()
+
+    url = property(lambda self: self.get('url').rstrip('/'))
+    token = property(lambda self: self.get('token'))
+    database = property(lambda self: self.get('database'))
+    verify_ssl = property(lambda self: self.get('verify_ssl', 'true').lower() not in ('0', 'false', 'no'))
+    ca_file = property(lambda self: self.get('ca_file'))
+
+    @property
+    def configured(self):
+        return bool(self.url and self.token)
+
+    @property
+    def port(self):
+        try:
+            return int(self.get('port', str(RELAY_PORT)))
+        except ValueError:
+            return RELAY_PORT
+
+    def allowed_origins(self):
+        """Pages allowed to wake the agent: the Odoo URL, plus any listed in
+        allowed_origins (for example a second domain of the same Odoo)."""
+        origins = {_origin(self.url)}
+        for extra in self.get('allowed_origins').split(','):
+            if extra.strip():
+                origins.add(_origin(extra.strip()))
+        return {o for o in origins if o}
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(url or '')
+    if not parts.scheme or not parts.netloc:
+        return ''
+    return '%s://%s' % (parts.scheme.lower(), parts.netloc.lower())
 
 
 # ------------------------------------------------------------------------- printers
@@ -402,6 +478,299 @@ class Agent:
                 time.sleep(backoff)
 
 
+# ------------------------------------------------------------- secure backup (relay)
+class RelayJournal:
+    """Local record of every request the agent sends to a tax authority.
+
+    A row is written ("sending") before the request goes out and updated with the
+    outcome after it. It holds no credentials: job number, a one-time job key, the
+    sale number, the outcome and the authority's answer. Rows still "sending" after
+    a crash are reported as "no answer" and never sent again.
+    """
+
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS jobs (
+            odoo TEXT, job INTEGER, nonce TEXT, usin TEXT, authority TEXT, state TEXT,
+            status INTEGER, text TEXT, error TEXT, tls TEXT, created REAL, updated REAL,
+            PRIMARY KEY (odoo, job, nonce))''')
+        if not IS_WINDOWS:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+    def seen(self, odoo, job, nonce):
+        with self.lock:
+            return self.db.execute('SELECT state FROM jobs WHERE odoo=? AND job=? AND nonce=?',
+                                   (odoo, job, nonce)).fetchone() is not None
+
+    def start(self, odoo, job):
+        now = time.time()
+        with self.lock:
+            self.db.execute('INSERT INTO jobs (odoo, job, nonce, usin, authority, state, created, updated) '
+                            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                            (odoo, job['job'], job['nonce'], job.get('usin') or '', job.get('authority') or '',
+                             'sending', now, now))
+
+    def finish(self, odoo, job, outcome):
+        with self.lock:
+            self.db.execute('UPDATE jobs SET state=?, status=?, text=?, error=?, tls=?, updated=? '
+                            'WHERE odoo=? AND job=? AND nonce=?',
+                            (outcome['outcome'], outcome.get('status'), outcome.get('text') or '',
+                             outcome.get('error') or '', outcome.get('tls') or '', time.time(),
+                             odoo, job['job'], job['nonce']))
+
+    def mark_reported(self, odoo, job, nonce, note=''):
+        with self.lock:
+            self.db.execute("UPDATE jobs SET state='reported', error=CASE WHEN ?='' THEN error ELSE ? END, "
+                            "updated=? WHERE odoo=? AND job=? AND nonce=?",
+                            (note, note, time.time(), odoo, job, nonce))
+
+    def recover(self):
+        """After a crash or power cut: a request that was going out may have reached the authority."""
+        with self.lock:
+            cur = self.db.execute("UPDATE jobs SET state='no_answer', error='The agent stopped while sending', "
+                                  "updated=? WHERE state='sending'", (time.time(),))
+            return cur.rowcount
+
+    def unreported(self, odoo):
+        with self.lock:
+            rows = self.db.execute("SELECT job, nonce, state, status, text, error, tls FROM jobs "
+                                   "WHERE odoo=? AND state IN ('answered', 'no_answer', 'unsent') ORDER BY created",
+                                   (odoo,)).fetchall()
+        return [{'job': r[0], 'nonce': r[1], 'outcome': r[2], 'status': r[3], 'text': r[4], 'error': r[5],
+                 'tls': r[6]} for r in rows]
+
+    def cleanup(self, days=90):
+        with self.lock:
+            self.db.execute("DELETE FROM jobs WHERE state='reported' AND updated < ?", (time.time() - days * 86400,))
+
+
+def _tls_context():
+    """TLS 1.2 or 1.3 only, certificate and host name checks (PRAL notice on TLS 1.2)."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def post_authority(job, connect_timeout=10):
+    """One POST to the tax authority. Returns an outcome:
+    answered (with status and text), unsent (the request certainly never left this
+    computer: no connection or TLS handshake) or no_answer (it may have arrived)."""
+    url = urllib.parse.urlsplit(job['url'])
+    if url.scheme not in ('https', 'http'):
+        return {'outcome': 'unsent', 'error': 'Unsupported address %s' % job['url']}
+    host, port = url.hostname, url.port or (443 if url.scheme == 'https' else 80)
+    path = url.path + ('?' + url.query if url.query else '')
+    body = json.dumps(job.get('body')).encode()
+    headers = dict(job.get('headers') or {})
+    headers.setdefault('Content-Type', 'application/json')
+    headers['Content-Length'] = str(len(body))
+    if url.scheme == 'https':
+        conn = http.client.HTTPSConnection(host, port, timeout=connect_timeout, context=_tls_context())
+    else:  # stand-in servers in tests only
+        conn = http.client.HTTPConnection(host, port, timeout=connect_timeout)
+    try:
+        conn.connect()  # TCP and the TLS handshake: nothing of the sale is sent yet
+    except (OSError, ssl.SSLError) as e:
+        conn.close()
+        return {'outcome': 'unsent', 'error': 'Could not connect to the authority: %s' % e}
+    tls = conn.sock.version() if hasattr(conn.sock, 'version') else 'none (test server)'
+    try:
+        conn.sock.settimeout(max(5, min(int(job.get('timeout') or 30), 120)))
+        conn.request(job.get('method') or 'POST', path, body=body, headers=headers)
+        response = conn.getresponse()
+        text = response.read().decode('utf-8', 'replace')
+        return {'outcome': 'answered', 'status': response.status, 'text': text[:200000], 'tls': tls}
+    except (OSError, http.client.HTTPException) as e:
+        return {'outcome': 'no_answer', 'error': 'No answer from the authority: %s' % e, 'tls': tls}
+    finally:
+        conn.close()
+        # the job (with the authority's token) is dropped by the caller right after this
+
+
+class Relay:
+    """Secure backup worker: claims jobs from Odoo, posts them, reports the outcome."""
+
+    def __init__(self, config):
+        self.settings = config.relay()
+        self.client = OdooClient(self.settings)
+        self.odoo = self.settings.url
+        self.journal = RelayJournal(os.path.join(os.path.dirname(os.path.abspath(config.path)),
+                                                 'relay_journal.sqlite3'))
+        self.work_lock = threading.Lock()  # one request to an authority at a time
+        self.poll_seconds = RELAY_POLL
+        self.last_hello = 0
+        recovered = self.journal.recover()
+        if recovered:
+            _logger.warning('Secure backup: %d request(s) were interrupted last time; reported as "no answer", '
+                            'never sent again.', recovered)
+
+    def hello(self):
+        res = self.client.request('/pk_tax_relay/v1/hello', {
+            'hostname': socket.gethostname(), 'os': '%s %s' % (platform.system(), platform.release()),
+            'version': VERSION})
+        self.poll_seconds = max(5, int(res.get('poll_seconds') or RELAY_POLL))
+        self.last_hello = time.time()
+        _logger.info('Secure backup connected as "%s" (%s), %d journal(s)', res.get('agent'), res.get('company'),
+                     len(res.get('journals') or []))
+        return res
+
+    def report(self, row):
+        """Send one outcome to Odoo. False when Odoo cannot be reached (kept for later)."""
+        body = {'job': row['job'], 'nonce': row['nonce'], 'outcome': row['outcome'], 'status': row.get('status'),
+                'text': row.get('text') or '', 'error': row.get('error') or '', 'tls': row.get('tls') or ''}
+        try:
+            res = self.client.request('/pk_tax_relay/v1/result', body)
+        except urllib.error.HTTPError as e:
+            if e.code == 409:  # released in Odoo meanwhile: Odoo no longer expects this outcome
+                self.journal.mark_reported(self.odoo, row['job'], row['nonce'], 'Odoo no longer expected it')
+                return {}
+            raise
+        self.journal.mark_reported(self.odoo, row['job'], row['nonce'])
+        return res
+
+    def flush(self):
+        for row in self.journal.unreported(self.odoo):
+            self.report(row)
+
+    def process(self, job):
+        """Post one claimed job exactly once and report it. Returns Odoo's result."""
+        with self.work_lock:
+            if self.journal.seen(self.odoo, job['job'], job['nonce']):
+                return {}
+            self.journal.start(self.odoo, job)
+            outcome = post_authority(job)
+            self.journal.finish(self.odoo, job, outcome)
+        _logger.info('Secure backup: %s %s -> %s%s', job.get('authority'), job.get('usin'), outcome['outcome'],
+                     ' (HTTP %s)' % outcome.get('status') if outcome.get('status') else '')
+        row = dict(outcome, job=job['job'], nonce=job['nonce'])
+        try:
+            return self.report(row)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            _logger.warning('Secure backup: outcome of %s kept, Odoo not reachable (%s)', job.get('usin'), e)
+            return {'state': 'pending_report'}
+
+    def wake(self, job_id):
+        """Called from the till: take this job now."""
+        jobs = self.client.request('/pk_tax_relay/v1/claim', {'job': int(job_id), 'limit': 1}).get('jobs') or []
+        if not jobs:
+            return {'state': 'not_waiting'}
+        return self.process(jobs[0]) or {'state': 'done'}
+
+    def run_once(self):
+        if time.time() - self.last_hello > 300:
+            self.hello()
+        self.flush()
+        jobs = self.client.request('/pk_tax_relay/v1/claim', {'limit': 5}).get('jobs') or []
+        unsent = 0
+        for job in jobs:
+            res = self.process(job)
+            unsent += 1 if res and res.get('relay') == 'queued' else 0
+        self.journal.cleanup()
+        return len(jobs), unsent
+
+    def run(self):
+        backoff = 0
+        while True:
+            try:
+                count, unsent = self.run_once()
+                # the shop cannot reach the authority either: wait longer before the next try
+                backoff = min(300, max(self.poll_seconds, backoff * 2)) if unsent else 0
+                time.sleep(backoff or (0 if count and not unsent else self.poll_seconds))
+            except AuthError as e:
+                _logger.error('Secure backup: %s', e)
+                time.sleep(MAX_BACKOFF)
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                backoff = min(MAX_BACKOFF, max(self.poll_seconds, backoff * 2 or 2))
+                _logger.warning('Secure backup: cannot reach Odoo (%s). Retrying in %ss.', e, backoff)
+                self.last_hello = 0
+                time.sleep(backoff)
+
+    # local wake-up listener ----------------------------------------------------
+    def serve(self):
+        relay = self
+        allowed = self.settings.allowed_origins()
+        port = self.settings.port
+        hosts = {'127.0.0.1:%d' % port, 'localhost:%d' % port}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            server_version = 'NovatorAgent/%s' % VERSION
+
+            def _cors(self):
+                origin = self.headers.get('Origin') or ''
+                if origin and origin.lower() in allowed:
+                    self.send_header('Access-Control-Allow-Origin', origin)
+                    self.send_header('Vary', 'Origin')
+                    self.send_header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
+                    self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+                    self.send_header('Access-Control-Allow-Private-Network', 'true')
+                    self.send_header('Access-Control-Max-Age', '600')
+
+            def _ok_request(self):
+                # Only this computer, and only pages of your Odoo (no other web site can use the agent).
+                if (self.headers.get('Host') or '').lower() not in hosts:
+                    return False
+                origin = (self.headers.get('Origin') or '').lower()
+                return not origin or origin in allowed
+
+            def _send(self, code, data):
+                body = json.dumps(data).encode()
+                self.send_response(code)
+                self._cors()
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_OPTIONS(self):
+                if not self._ok_request():
+                    return self._send(403, {'error': 'origin'})
+                self.send_response(204)
+                self._cors()
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_GET(self):
+                if not self._ok_request():
+                    return self._send(403, {'error': 'origin'})
+                if self.path == '/relay/status':
+                    return self._send(200, {'agent': 'Novator Agent', 'version': VERSION, 'relay': True})
+                self._send(404, {'error': 'not_found'})
+
+            def do_POST(self):
+                if not self._ok_request() or not (self.headers.get('Origin') or ''):
+                    return self._send(403, {'error': 'origin'})
+                if self.path != '/relay/wake':
+                    return self._send(404, {'error': 'not_found'})
+                try:
+                    length = min(int(self.headers.get('Content-Length') or 0), 10000)
+                    body = json.loads(self.rfile.read(length) or b'{}')
+                    job_id = int(body.get('job'))
+                except (ValueError, TypeError):
+                    return self._send(400, {'error': 'job'})
+                if body.get('db') and relay.settings.database and body['db'] != relay.settings.database:
+                    return self._send(400, {'error': 'database'})
+                try:
+                    return self._send(200, relay.wake(job_id))
+                except AuthError as e:
+                    return self._send(502, {'error': str(e)})
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    return self._send(502, {'error': 'Odoo not reachable: %s' % e})
+
+            def log_message(self, fmt, *args):
+                _logger.debug('wake listener: ' + fmt, *args)
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        server.daemon_threads = True
+        _logger.info('Secure backup: listening for the till on 127.0.0.1:%d', port)
+        threading.Thread(target=server.serve_forever, name='relay-wake', daemon=True).start()
+        return server
+
+
 # ------------------------------------------------------------------------------ main
 def setup_logging(config_path):
     fmt = logging.Formatter('%(asctime)s %(levelname)s %(message)s')
@@ -434,6 +803,23 @@ def cmd_setup(config):
         print('Could not connect yet: %s' % e)
 
 
+def cmd_relay_setup(config):
+    relay = config.relay()
+    print('Novator Agent %s: secure backup for the Pakistan Tax apps' % VERSION)
+    print('In Odoo: Accounting > Pakistan Tax > Novator Agents > New > Connect Agent.')
+    url = input('Odoo URL [%s]: ' % (relay.url or config.url)).strip() or relay.url or config.url
+    token = input('Agent token (starts with nvr_): ').strip() or relay.token
+    database = input('Database (leave empty if Odoo has one database) [%s]: ' % (relay.database or config.database)
+                     ).strip() or relay.database or config.database
+    config.save_relay(url, token, database, relay.port)
+    print('Saved %s' % config.path)
+    try:
+        Relay(Config(config.path)).hello()
+        print('Connected. The agent now shows in Odoo and reports sales when the server cannot.')
+    except Exception as e:  # noqa: BLE001
+        print('Could not connect yet: %s' % e)
+
+
 def main(argv):
     command = argv[1] if len(argv) > 1 else 'run'
     path = default_config_path()
@@ -442,6 +828,8 @@ def main(argv):
     config = Config(path)
     if command == 'setup':
         return cmd_setup(config)
+    if command == 'relay-setup':
+        return cmd_relay_setup(config)
     setup_logging(path)
     if command == 'version':
         print(VERSION)
@@ -453,30 +841,51 @@ def main(argv):
             raise SystemExit('No [biometric] section with a token in %s' % path)
         nv_biometric.BiometricWorker(bio, VERSION).test()
         return
-    agent = Agent(config)
+    print_ready = bool(config.url and config.token)
+    relay_ready = config.relay().configured
     if command == 'printers':
-        for p in agent.printers():
+        for p in Agent(config).printers():
             print('%s%s' % (p['name'], ' (default)' if p.get('default') else ''))
         return
-    printing = bool(config.url and config.token)
-    if not printing and not bio.enabled:
-        raise SystemExit('Not configured. Run: %s setup' % os.path.basename(argv[0]))
+    if command == 'relay-once':
+        if not relay_ready:
+            raise SystemExit('Secure backup not configured. Run: %s relay-setup' % os.path.basename(argv[0]))
+        relay = Relay(config)
+        relay.hello()
+        print('jobs: %d, not sent: %d' % relay.run_once())
+        return
     if command == 'once':
-        if printing:
+        if not print_ready and not bio.enabled:
+            raise SystemExit('Not configured. Run: %s setup' % os.path.basename(argv[0]))
+        if print_ready:
+            agent = Agent(config)
             agent.hello()
             agent.poll_once()
         if bio.enabled:
             nv_biometric.BiometricWorker(bio, VERSION).cycle()
         return
+    if not print_ready and not relay_ready and not bio.enabled:
+        raise SystemExit('Not configured. Run: %s setup (Direct Print) or %s relay-setup (secure backup), or add a '
+                         '[biometric] section' % (os.path.basename(argv[0]), os.path.basename(argv[0])))
+    _logger.info('Novator Print Agent %s starting (config %s)', VERSION, path)
     if bio.enabled:
         worker = nv_biometric.BiometricWorker(bio, VERSION)
         _logger.info('Biometric devices: on (%s)', bio.url)
-        if not printing:
-            _logger.info('Novator Agent %s starting (biometric only, config %s)', VERSION, path)
-            worker.run()
-            return
+        if not print_ready and not relay_ready:
+            return worker.run()
         threading.Thread(target=worker.run, name='biometric', daemon=True).start()
-    _logger.info('Novator Print Agent %s starting (%s, config %s)', VERSION, agent.backend.name, path)
+    if relay_ready:
+        relay = Relay(config)
+        try:
+            relay.serve()
+        except OSError as e:
+            _logger.error('Secure backup: cannot listen on 127.0.0.1:%d (%s); the till cannot wake the agent, '
+                          'it still checks Odoo every %ss.', config.relay().port, e, RELAY_POLL)
+        if not print_ready:
+            return relay.run()
+        threading.Thread(target=relay.run, name='relay', daemon=True).start()
+    agent = Agent(config)
+    _logger.info('Printing through %s', agent.backend.name)
     agent.run()
 
 
