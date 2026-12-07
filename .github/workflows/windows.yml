@@ -65,6 +65,25 @@ jobs:
           $code = $LASTEXITCODE
           Stop-Process -Id $srv.Id
           exit $code
+      - name: Test secure backup with the Python source
+        shell: pwsh
+        run: |
+          $srv = Start-Process python -ArgumentList "tests\fake_relay.py","8399","8398","nvr_citoken_0123456789abcdef","C:\nvr\out" -PassThru
+          Start-Sleep 2
+          python tests\check_relay.py novator_print_agent.py C:\nvr 8399 8397
+          $code = $LASTEXITCODE
+          Stop-Process -Id $srv.Id
+          exit $code
+      - name: Test secure backup with the built exe
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force C:\nvr2 -ErrorAction SilentlyContinue
+          $srv = Start-Process python -ArgumentList "tests\fake_relay.py","8399","8398","nvr_citoken_0123456789abcdef","C:\nvr2\out" -PassThru
+          Start-Sleep 2
+          python tests\check_relay.py dist\NovatorPrintAgent.exe C:\nvr2 8399 8397
+          $code = $LASTEXITCODE
+          Stop-Process -Id $srv.Id
+          exit $code
       - name: Build installer
         shell: pwsh
         run: |
@@ -80,9 +99,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "logon task missing" }
           $ini = Get-Content "C:\ProgramData\Novator Print Agent\novator_print_agent.ini" -Raw
           if ($ini -notmatch "nvp_citoken_0123456789abcdef") { throw "token not written" }
+          if ($ini -match "\[relay\]") { throw "relay section written without a relay token" }
           Start-Process "C:\Program Files\Novator Print Agent\unins000.exe" -ArgumentList "/VERYSILENT" -Wait
           schtasks /Query /TN "Novator Print Agent" 2>$null
           if ($LASTEXITCODE -eq 0) { throw "task left after uninstall" }
+          Start-Process dist\NovatorPrintAgentSetup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/URL=http://127.0.0.1:8099","/RELAYTOKEN=nvr_citoken_0123456789abcdef" -Wait
+          $ini = Get-Content "C:\ProgramData\Novator Print Agent\novator_print_agent.ini" -Raw
+          $ini
+          if ($ini -notmatch "nvr_citoken_0123456789abcdef") { throw "relay token not written" }
+          Start-Process "C:\Program Files\Novator Print Agent\unins000.exe" -ArgumentList "/VERYSILENT" -Wait
           "install / uninstall OK"
           exit 0
       - uses: actions/upload-artifact@v4
